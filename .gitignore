@@ -1,0 +1,26 @@
+# Dependencies and builds
+node_modules/
+/web/dist/
+.vercel
+
+# Credentials and local data
+.env
+.env.*
+!.env.example
+/data/
+
+# Local notes, checks and scratch files
+ТЗ
+/.audit/
+tmp*
+
+# Coding agents: settings, skills and their workspaces
+/.agents/
+/.claude/
+/.codex/
+/skills-lock.json
+/ultrademo-workspace/
+
+# Promo video project and its renders, kept on this machine only
+/video/
+/out/

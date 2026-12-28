@@ -1,0 +1,88 @@
+# Snapshots for the hosted app. A Vercel function cannot write files, so the snapshot is taken here: pull the store from
+# the `store` release, collect, check, push the store back and deploy it with the code.
+# Off until the repository variable SNAPSHOTS is `on`. Secrets: COINGECKO_API (Analyst) or COINGECKO_DEMO_API (free),
+# VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID.
+# The release starts with `gh release create store` and `pnpm store:push` from a machine that has data/store.
+#
+# Budget, docs/ARCHITECTURE.md#budget. GitHub starts about one in six of these schedules, so the job asks often and takes a
+# snapshot when the last attempt is at least 300 minutes old: at most 149 in 31 days. A failed attempt counts, so an outage
+# is not retried at every start. 300 is `collection.everyMinutes` in shared/methodology.ts.
+# A private repository has $12 of free runner time a month. 1,488 one-minute checks on the small runner ($0.002) and 149
+# snapshots of at most 8 minutes on the standard one ($0.006) are $10.13. Raising a number here needs this sum again.
+name: Snapshot
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+    - cron: '53 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write # The `store` release.
+  actions: write # Keeping the schedule on.
+
+concurrency:
+  group: snapshot
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  due:
+    if: vars.SNAPSHOTS == 'on'
+    runs-on: ubuntu-slim
+    timeout-minutes: 1
+    outputs:
+      yes: ${{ steps.due.outputs.yes }}
+    steps:
+      - name: Is a snapshot due?
+        id: due
+        run: |
+          last=$(gh release view store --json assets --jq '.assets[] | select(.name == "attempt.txt") | .createdAt')
+          echo "Last attempt: ${last:-none}"
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ -n "$last" ] && [ $(( $(date +%s) - $(date -d "$last" +%s) )) -lt $(( 300 * 60 )) ]; then exit 0; fi
+          date -u > attempt.txt
+          gh release upload store attempt.txt --clobber
+          echo 'yes=true' >> "$GITHUB_OUTPUT"
+      # GitHub turns off the schedule of a public repository after 60 days without activity. This asks to keep it on.
+      - name: Keep the schedule on
+        if: steps.due.outputs.yes
+        continue-on-error: true
+        run: gh api --method PUT "repos/$GH_REPO/actions/workflows/snapshot.yml/enable"
+
+  snapshot:
+    needs: due
+    if: needs.due.outputs.yes
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      # Without a key the runner shares its address, and the public limit, with strangers.
+      - name: Is there a CoinGecko key?
+        env:
+          KEYS: ${{ secrets.COINGECKO_API }}${{ secrets.COINGECKO_DEMO_API }}
+        run: test -n "$KEYS" || { echo '::error::Set the COINGECKO_API or COINGECKO_DEMO_API secret.'; exit 1; }
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --prod
+      - run: pnpm store:pull
+      - name: Take a snapshot
+        env:
+          COINGECKO_API: ${{ secrets.COINGECKO_API }}
+          COINGECKO_DEMO_API: ${{ secrets.COINGECKO_DEMO_API }}
+        run: pnpm snapshot --if-older 30
+      - run: pnpm storage:audit
+      - name: Keep the store
+        run: pnpm store:push
+      # Vercel builds on its own time: waiting here would spend a minute or two of each run.
+      - name: Deploy the store with the code
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: npx --yes vercel@69.10.0 deploy --prod --yes --no-wait --token "$VERCEL_TOKEN"
